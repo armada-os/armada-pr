@@ -1,0 +1,155 @@
+---
+name: Publish
+
+# Publishes an armada-os/armada PR run's container artifact as pr-N. The payload
+# and artifact are untrusted, so the run is re-validated and nothing from it runs.
+on:
+  repository_dispatch:
+    types: [pr-build-finished]
+
+permissions: {}
+
+env:
+  SOURCE_REPO: armada-os/armada
+  SOURCE_WORKFLOW: .github/workflows/pr.yml
+  DEST: ghcr.io/armada-os/armada-pr
+  # The current image is about 6.3 GiB.
+  MAX_ARTIFACT_BYTES: "12884901888"
+
+jobs:
+  validate:
+    name: Validate run
+    runs-on: ubuntu-24.04
+    outputs:
+      pr: ${{ steps.check.outputs.pr }}
+      head_sha: ${{ steps.check.outputs.head_sha }}
+      head_repo: ${{ steps.check.outputs.head_repo }}
+      artifact_id: ${{ steps.check.outputs.artifact_id }}
+      artifact_digest: ${{ steps.check.outputs.artifact_digest }}
+    steps:
+      - name: Check the run, artifact and PR
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.client_payload.run_id }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "${RUN_ID}" =~ ^[0-9]+$ ]] || fail "run_id is not a number"
+
+          run=$(gh api "repos/${SOURCE_REPO}/actions/runs/${RUN_ID}")
+          [ "$(jq -r .repository.full_name <<<"${run}")" = "${SOURCE_REPO}" ] || fail "run is not from ${SOURCE_REPO}"
+          [ "$(jq -r .path <<<"${run}")" = "${SOURCE_WORKFLOW}" ] || fail "run is not ${SOURCE_WORKFLOW}"
+          [ "$(jq -r .event <<<"${run}")" = "pull_request" ] || fail "run was not triggered by a PR"
+          [ "$(jq -r .conclusion <<<"${run}")" = "success" ] || fail "run did not succeed"
+          head_sha=$(jq -r .head_sha <<<"${run}")
+          head_repo=$(jq -r .head_repository.full_name <<<"${run}")
+          [[ "${head_sha}" =~ ^[0-9a-f]{40}$ ]] || fail "bad head_sha"
+
+          artifacts=$(gh api "repos/${SOURCE_REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" |
+            jq -c '[.artifacts[] | select(.expired | not) | select(.name | test("^armada-container-pr[0-9]+$"))]')
+          [ "$(jq length <<<"${artifacts}")" = 1 ] || fail "expected exactly one container artifact"
+          artifact_id=$(jq -r '.[0].id' <<<"${artifacts}")
+          artifact_size=$(jq -r '.[0].size_in_bytes' <<<"${artifacts}")
+          artifact_digest=$(jq -r '.[0].digest' <<<"${artifacts}")
+          pr=$(jq -r '.[0].name | ltrimstr("armada-container-pr")' <<<"${artifacts}")
+          # GitHub resolves pulls/0955 to 955, which would publish an alias tag.
+          [[ "${pr}" =~ ^[1-9][0-9]*$ ]] || fail "bad PR number in artifact name"
+          [ "${artifact_size}" -le "${MAX_ARTIFACT_BYTES}" ] || fail "artifact is ${artifact_size} bytes, over the cap"
+          [[ "${artifact_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "artifact has no sha256 digest"
+
+          # The PR number comes from the artifact name, which the PR controls.
+          pull=$(gh api "repos/${SOURCE_REPO}/pulls/${pr}")
+          [ "$(jq -r .number <<<"${pull}")" = "${pr}" ] || fail "PR number mismatch"
+          [ "$(jq -r .state <<<"${pull}")" = "open" ] || fail "PR #${pr} is not open"
+          [ "$(jq -r .head.sha <<<"${pull}")" = "${head_sha}" ] || fail "PR #${pr} has moved past ${head_sha}"
+          [ "$(jq -r .head.repo.full_name <<<"${pull}")" = "${head_repo}" ] || fail "PR #${pr} head repo does not match the run"
+
+          {
+            echo "pr=${pr}"
+            echo "head_sha=${head_sha}"
+            echo "head_repo=${head_repo}"
+            echo "artifact_id=${artifact_id}"
+            echo "artifact_digest=${artifact_digest}"
+          } >> "${GITHUB_OUTPUT}"
+
+  publish:
+    name: Publish pr-${{ needs.validate.outputs.pr }}
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      packages: write
+    concurrency:
+      group: publish-pr-${{ needs.validate.outputs.pr }}
+      cancel-in-progress: true
+    env:
+      PR: ${{ needs.validate.outputs.pr }}
+      HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
+      HEAD_REPO: ${{ needs.validate.outputs.head_repo }}
+      ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
+      ARTIFACT_DIGEST: ${{ needs.validate.outputs.artifact_digest }}
+    steps:
+      - name: Free disk space
+        run: |
+          # The zip, the tar and skopeo's unpacked copy need about 20 GB at peak.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache /usr/local/.ghcup
+          df -h "${RUNNER_TEMP}"
+
+      - name: Download the artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          zip="${RUNNER_TEMP}/artifact.zip"
+          curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" -o "${zip}" \
+            "https://api.github.com/repos/${SOURCE_REPO}/actions/artifacts/${ARTIFACT_ID}/zip"
+          echo "${ARTIFACT_DIGEST#sha256:}  ${zip}" | sha256sum -c -
+          entries=$(unzip -Z1 "${zip}")
+          [ "${entries}" = "armada-pr-${PR}.tar" ] || { echo "::error::unexpected artifact contents"; exit 1; }
+          unpacked=$(unzip -Zl "${zip}" | awk 'NR == 3 {print $4}')
+          [[ "${unpacked}" =~ ^[0-9]+$ ]] && [ "${unpacked}" -le "${MAX_ARTIFACT_BYTES}" ] ||
+            { echo "::error::archive unpacks to ${unpacked} bytes, over the cap"; exit 1; }
+          # Fixed output name: nothing in the zip chooses a path.
+          unzip -p "${zip}" "${entries}" > "${RUNNER_TEMP}/image.tar"
+          rm -f "${zip}"
+
+      - name: Check the archive
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          tar="${RUNNER_TEMP}/image.tar"
+          index=$(tar -xOf "${tar}" index.json)
+          [ "$(jq '.manifests | length' <<<"${index}")" = 1 ] || fail "archive must hold exactly one manifest"
+          [ "$(jq -r '.manifests[0].mediaType' <<<"${index}")" = "application/vnd.oci.image.manifest.v1+json" ] ||
+            fail "archive must hold a single-platform OCI image manifest"
+          digest=$(jq -r '.manifests[0].digest' <<<"${index}")
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "bad manifest digest"
+          manifest=$(tar -xOf "${tar}" "blobs/sha256/${digest#sha256:}")
+          # Foreign layers would make devices fetch arbitrary URLs.
+          [ "$(jq '[.layers[] | select(has("urls"))] | length' <<<"${manifest}")" = 0 ] || fail "archive has foreign layers"
+
+      - name: Install skopeo
+        run: command -v skopeo >/dev/null || { sudo apt-get update && sudo apt-get install -y skopeo; }
+
+      - name: Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Re-check right before pushing so an older build never replaces a newer one.
+          pull=$(gh api "repos/${SOURCE_REPO}/pulls/${PR}")
+          [ "$(jq -r .state <<<"${pull}")" = "open" ] || { echo "PR #${PR} closed, not publishing."; exit 0; }
+          [ "$(jq -r .head.sha <<<"${pull}")" = "${HEAD_SHA}" ] || { echo "PR #${PR} moved past ${HEAD_SHA}, not publishing."; exit 0; }
+
+          printf '%s' "${GH_TOKEN}" | skopeo login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          export TMPDIR="${RUNNER_TEMP}"
+          skopeo copy --preserve-digests --remove-signatures --digestfile "${RUNNER_TEMP}/digest" \
+            "oci-archive:${RUNNER_TEMP}/image.tar" "docker://${DEST}:pr-${PR}"
+          {
+            echo "### Published \`${DEST}:pr-${PR}\`"
+            echo
+            echo "- PR: https://github.com/${SOURCE_REPO}/pull/${PR} (${HEAD_REPO} at ${HEAD_SHA})"
+            echo "- Digest: \`$(cat "${RUNNER_TEMP}/digest")\`"
+            echo "- Unsigned and unreviewed. Rebase with \`armada-rebase pr-${PR}\`."
+          } >> "${GITHUB_STEP_SUMMARY}"

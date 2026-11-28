@@ -1,0 +1,72 @@
+---
+name: Cleanup
+
+# Deletes pr-N when its PR closes. The nightly run catches missed close events
+# and deletes untagged builds 7 days after they were pushed.
+on:
+  repository_dispatch:
+    types: [pr-closed]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cleanup-${{ github.event.client_payload.pr || 'sweep' }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: armada-os/armada
+  PACKAGE: orgs/armada-os/packages/container/armada-pr
+  UNTAGGED_DAYS: "7"
+
+jobs:
+  cleanup:
+    name: Cleanup
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Delete versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          CLOSED_PR: ${{ github.event.client_payload.pr }}
+        run: |
+          set -euo pipefail
+          if ! versions=$(gh api --paginate "${PACKAGE}/versions?per_page=100" 2>err | jq -s 'add // []'); then
+            grep -q "HTTP 404" err && { echo "No armada-pr package yet."; exit 0; }
+            cat err >&2
+            exit 1
+          fi
+
+          failed=0
+          # GHCR deletes versions, not tags, so a version shared with an open PR stays.
+          # An API error reads as not closed, which keeps the version.
+          deletable() {
+            local tag
+            for tag in $(jq -r --argjson id "$1" '.[] | select(.id == $id) | .metadata.container.tags[]' <<<"${versions}"); do
+              [[ "${tag}" =~ ^pr-[1-9][0-9]*$ ]] || return 1
+              [ "$(gh api "repos/${SOURCE_REPO}/pulls/${tag#pr-}" --jq .state)" = "closed" ] || return 1
+            done
+          }
+          delete() {
+            echo "Deleting version $1 ($2)"
+            gh api -X DELETE "${PACKAGE}/versions/$1" || failed=1
+          }
+
+          if [ "${EVENT}" = "repository_dispatch" ]; then
+            [[ "${CLOSED_PR}" =~ ^[1-9][0-9]*$ ]] || { echo "::error::pr is not a number"; exit 1; }
+            ids=$(jq -r --arg t "pr-${CLOSED_PR}" '.[] | select(.metadata.container.tags | index($t)) | .id' <<<"${versions}")
+          else
+            cutoff=$(date -u -d "${UNTAGGED_DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)
+            for id in $(jq -r --arg c "${cutoff}" '.[] | select((.metadata.container.tags | length) == 0 and .created_at < $c) | .id' <<<"${versions}"); do
+              delete "${id}" untagged
+            done
+            ids=$(jq -r '.[] | select(.metadata.container.tags | length > 0) | .id' <<<"${versions}")
+          fi
+          for id in ${ids}; do
+            if deletable "${id}"; then delete "${id}" "$(jq -r --argjson id "${id}" '.[] | select(.id == $id) | .metadata.container.tags | join(",")' <<<"${versions}")"; fi
+          done
+          exit "${failed}"
