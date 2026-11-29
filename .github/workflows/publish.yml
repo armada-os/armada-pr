@@ -1,5 +1,7 @@
 ---
 name: Publish
+# The run name is an interface: keep it "publish <run_id>".
+run-name: publish ${{ github.event.client_payload.run_id }}
 
 # Publishes an armada-os/armada PR run's container artifact as pr-N. The payload
 # and artifact are untrusted, so the run is re-validated and nothing from it runs.
@@ -41,18 +43,25 @@ jobs:
           [ "$(jq -r .repository.full_name <<<"${run}")" = "${SOURCE_REPO}" ] || fail "run is not from ${SOURCE_REPO}"
           [ "$(jq -r .path <<<"${run}")" = "${SOURCE_WORKFLOW}" ] || fail "run is not ${SOURCE_WORKFLOW}"
           [ "$(jq -r .event <<<"${run}")" = "pull_request" ] || fail "run was not triggered by a PR"
-          [ "$(jq -r .conclusion <<<"${run}")" = "success" ] || fail "run did not succeed"
+          # The run may still be building its disk image. Only the artifact matters.
+          case "$(jq -r .conclusion <<<"${run}")" in
+            null|success) ;;
+            *) fail "run did not succeed" ;;
+          esac
           head_sha=$(jq -r .head_sha <<<"${run}")
           head_repo=$(jq -r .head_repository.full_name <<<"${run}")
           [[ "${head_sha}" =~ ^[0-9a-f]{40}$ ]] || fail "bad head_sha"
 
+          # A re-run lists the earlier attempts' artifacts too.
+          started=$(jq -r .run_started_at <<<"${run}")
           artifacts=$(gh api "repos/${SOURCE_REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" |
-            jq -c '[.artifacts[] | select(.expired | not) | select(.name | test("^armada-container-pr[0-9]+$"))]')
+            jq -c --arg s "${started}" '[.artifacts[] | select(.expired | not) | select(.created_at >= $s)
+              | select(.name | test("^armada-container-pr[0-9]+(\\.tar)?$"))]')
           [ "$(jq length <<<"${artifacts}")" = 1 ] || fail "expected exactly one container artifact"
           artifact_id=$(jq -r '.[0].id' <<<"${artifacts}")
           artifact_size=$(jq -r '.[0].size_in_bytes' <<<"${artifacts}")
           artifact_digest=$(jq -r '.[0].digest' <<<"${artifacts}")
-          pr=$(jq -r '.[0].name | ltrimstr("armada-container-pr")' <<<"${artifacts}")
+          pr=$(jq -r '.[0].name | ltrimstr("armada-container-pr") | rtrimstr(".tar")' <<<"${artifacts}")
           # GitHub resolves pulls/0955 to 955, which would publish an alias tag.
           [[ "${pr}" =~ ^[1-9][0-9]*$ ]] || fail "bad PR number in artifact name"
           [ "${artifact_size}" -le "${MAX_ARTIFACT_BYTES}" ] || fail "artifact is ${artifact_size} bytes, over the cap"
@@ -78,6 +87,8 @@ jobs:
     needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      published: ${{ steps.push.outputs.published }}
     permissions:
       packages: write
     concurrency:
@@ -90,11 +101,12 @@ jobs:
       ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
       ARTIFACT_DIGEST: ${{ needs.validate.outputs.artifact_digest }}
     steps:
-      - name: Free disk space
+      - name: Install tools
         run: |
-          # The zip, the tar and skopeo's unpacked copy need about 20 GB at peak.
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache /usr/local/.ghcup
-          df -h "${RUNNER_TEMP}"
+          missing=""
+          command -v skopeo >/dev/null || missing+=" skopeo"
+          command -v aria2c >/dev/null || missing+=" aria2"
+          [ -z "${missing}" ] || { sudo apt-get update && sudo apt-get install -y ${missing}; }
 
       - name: Download the artifact
         env:
@@ -102,9 +114,22 @@ jobs:
         run: |
           set -euo pipefail
           zip="${RUNNER_TEMP}/artifact.zip"
-          curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" -o "${zip}" \
-            "https://api.github.com/repos/${SOURCE_REPO}/actions/artifacts/${ARTIFACT_ID}/zip"
+          # The API redirects to a signed blob URL; one connection gets about 20 MB/s.
+          url=$(curl -fsS --retry 3 -o /dev/null -w '%{redirect_url}' -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${SOURCE_REPO}/actions/artifacts/${ARTIFACT_ID}/zip")
+          [[ "${url}" == https://* ]] || { echo "::error::no download URL for artifact ${ARTIFACT_ID}"; exit 1; }
+          # The signed URL expires within minutes, so a late retry needs a fresh one.
+          aria2c --max-connection-per-server=16 --split=16 --min-split-size=64M --max-tries=5 \
+            --file-allocation=none --summary-interval=0 --show-console-readout=false --console-log-level=warn \
+            --dir="${RUNNER_TEMP}" --out=artifact.zip "${url}" ||
+            curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" -o "${zip}" \
+              "https://api.github.com/repos/${SOURCE_REPO}/actions/artifacts/${ARTIFACT_ID}/zip"
           echo "${ARTIFACT_DIGEST#sha256:}  ${zip}" | sha256sum -c -
+          # Uploads with archive: false arrive as the tar itself.
+          if [ "$(head -c 2 "${zip}")" != "PK" ]; then
+            mv "${zip}" "${RUNNER_TEMP}/image.tar"
+            exit 0
+          fi
           entries=$(unzip -Z1 "${zip}")
           [ "${entries}" = "armada-pr-${PR}.tar" ] || { echo "::error::unexpected artifact contents"; exit 1; }
           unpacked=$(unzip -Zl "${zip}" | awk 'NR == 3 {print $4}')
@@ -128,11 +153,14 @@ jobs:
           manifest=$(tar -xOf "${tar}" "blobs/sha256/${digest#sha256:}")
           # Foreign layers would make devices fetch arbitrary URLs.
           [ "$(jq '[.layers[] | select(has("urls"))] | length' <<<"${manifest}")" = 0 ] || fail "archive has foreign layers"
-
-      - name: Install skopeo
-        run: command -v skopeo >/dev/null || { sudo apt-get update && sudo apt-get install -y skopeo; }
+          config_digest=$(jq -r '.config.digest' <<<"${manifest}")
+          [[ "${config_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "bad config digest"
+          config=$(tar -xOf "${tar}" "blobs/sha256/${config_digest#sha256:}")
+          jq -e '.os == "linux" and .architecture == "arm64" and .config.Labels["containers.bootc"] == "1"' \
+            <<<"${config}" >/dev/null || fail "archive is not an arm64 bootc image"
 
       - name: Push
+        id: push
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -146,6 +174,7 @@ jobs:
           export TMPDIR="${RUNNER_TEMP}"
           skopeo copy --preserve-digests --remove-signatures --digestfile "${RUNNER_TEMP}/digest" \
             "oci-archive:${RUNNER_TEMP}/image.tar" "docker://${DEST}:pr-${PR}"
+          echo "published=true" >> "${GITHUB_OUTPUT}"
           {
             echo "### Published \`${DEST}:pr-${PR}\`"
             echo
@@ -153,3 +182,14 @@ jobs:
             echo "- Digest: \`$(cat "${RUNNER_TEMP}/digest")\`"
             echo "- Unsigned and unreviewed. Rebase with \`armada-rebase pr-${PR}\`."
           } >> "${GITHUB_STEP_SUMMARY}"
+
+  # The push step exits 0 when it skips a superseded build, so success alone
+  # does not mean pr-N was updated.
+  published:
+    name: Published
+    needs: publish
+    if: needs.publish.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Done
+        run: echo "pr-N is live."

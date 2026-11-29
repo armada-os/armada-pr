@@ -1,25 +1,27 @@
 ---
 name: Cleanup
 
-# Deletes pr-N when its PR closes. The nightly run catches missed close events
-# and deletes untagged builds 7 days after they were pushed.
+# Deletes a PR's image 7 days after the PR closes, and untagged builds 7 days
+# after they were pushed. A manual run with a PR number deletes it at once.
 on:
-  repository_dispatch:
-    types: [pr-closed]
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
+    inputs:
+      pr:
+        description: "Delete this PR's image now (e.g. 955). Empty runs the normal sweep."
+        required: false
 
 permissions: {}
 
 concurrency:
-  group: cleanup-${{ github.event.client_payload.pr || 'sweep' }}
+  group: cleanup
   cancel-in-progress: false
 
 env:
   SOURCE_REPO: armada-os/armada
   PACKAGE: orgs/armada-os/packages/container/armada-pr
-  UNTAGGED_DAYS: "7"
+  KEEP_DAYS: "7"
 
 jobs:
   cleanup:
@@ -31,8 +33,7 @@ jobs:
       - name: Delete versions
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          CLOSED_PR: ${{ github.event.client_payload.pr }}
+          FORCE_PR: ${{ inputs.pr }}
         run: |
           set -euo pipefail
           if ! versions=$(gh api --paginate "${PACKAGE}/versions?per_page=100" 2>err | jq -s 'add // []'); then
@@ -40,33 +41,47 @@ jobs:
             cat err >&2
             exit 1
           fi
-
+          cutoff=$(date -u -d "${KEEP_DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)
           failed=0
-          # GHCR deletes versions, not tags, so a version shared with an open PR stays.
-          # An API error reads as not closed, which keeps the version.
-          deletable() {
-            local tag
-            for tag in $(jq -r --argjson id "$1" '.[] | select(.id == $id) | .metadata.container.tags[]' <<<"${versions}"); do
-              [[ "${tag}" =~ ^pr-[1-9][0-9]*$ ]] || return 1
-              [ "$(gh api "repos/${SOURCE_REPO}/pulls/${tag#pr-}" --jq .state)" = "closed" ] || return 1
-            done
-          }
+          # GHCR refuses to delete a package's last tagged version; the next
+          # publish makes it deletable again.
           delete() {
             echo "Deleting version $1 ($2)"
-            gh api -X DELETE "${PACKAGE}/versions/$1" || failed=1
+            gh api -X DELETE "${PACKAGE}/versions/$1" 2>del-err && return
+            if grep -qi "last tagged version" del-err; then
+              echo "::notice::kept version $1, the package's last tagged version"
+            else
+              cat del-err >&2
+              failed=1
+            fi
+          }
+          tags_of() {
+            jq -r --argjson id "$1" '.[] | select(.id == $id) | .metadata.container.tags | join(",")' <<<"${versions}"
           }
 
-          if [ "${EVENT}" = "repository_dispatch" ]; then
-            [[ "${CLOSED_PR}" =~ ^[1-9][0-9]*$ ]] || { echo "::error::pr is not a number"; exit 1; }
-            ids=$(jq -r --arg t "pr-${CLOSED_PR}" '.[] | select(.metadata.container.tags | index($t)) | .id' <<<"${versions}")
-          else
-            cutoff=$(date -u -d "${UNTAGGED_DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)
-            for id in $(jq -r --arg c "${cutoff}" '.[] | select((.metadata.container.tags | length) == 0 and .created_at < $c) | .id' <<<"${versions}"); do
-              delete "${id}" untagged
+          if [ -n "${FORCE_PR}" ]; then
+            [[ "${FORCE_PR}" =~ ^[1-9][0-9]*$ ]] || { echo "::error::pr is not a number"; exit 1; }
+            for id in $(jq -r --arg t "pr-${FORCE_PR}" '.[] | select(.metadata.container.tags | index($t)) | .id' <<<"${versions}"); do
+              delete "${id}" "$(tags_of "${id}")"
             done
-            ids=$(jq -r '.[] | select(.metadata.container.tags | length > 0) | .id' <<<"${versions}")
+            exit "${failed}"
           fi
-          for id in ${ids}; do
-            if deletable "${id}"; then delete "${id}" "$(jq -r --argjson id "${id}" '.[] | select(.id == $id) | .metadata.container.tags | join(",")' <<<"${versions}")"; fi
+
+          for id in $(jq -r --arg c "${cutoff}" '.[] | select((.metadata.container.tags | length) == 0 and .created_at < $c) | .id' <<<"${versions}"); do
+            delete "${id}" untagged
+          done
+
+          # GHCR deletes versions, not tags, so every PR tagged on a version must be expired.
+          # An API error leaves closed_at empty, which keeps the version.
+          expired() {
+            local tag closed
+            for tag in $(jq -r --argjson id "$1" '.[] | select(.id == $id) | .metadata.container.tags[]' <<<"${versions}"); do
+              [[ "${tag}" =~ ^pr-[1-9][0-9]*$ ]] || return 1
+              closed=$(gh api "repos/${SOURCE_REPO}/pulls/${tag#pr-}" --jq '.closed_at // ""') || closed=""
+              [ -n "${closed}" ] && [[ "${closed}" < "${cutoff}" ]] || return 1
+            done
+          }
+          for id in $(jq -r '.[] | select((.metadata.container.tags | length) > 0) | .id' <<<"${versions}"); do
+            if expired "${id}"; then delete "${id}" "$(tags_of "${id}")"; fi
           done
           exit "${failed}"
